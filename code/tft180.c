@@ -34,6 +34,18 @@ extern float variance_acc;
 void tft180()
 {  //  tft180_displayimage032_zoom(Image_Use[0], LCDW, LCDH, LCDW, LCDH);    //灰度图像
    // tft180_displayimage03x(mt9v03x_image[0], 94, 60);
+    static uint8 refresh_cnt = 0;
+
+    //跑车的时候刷屏很慢  主循环里刷一次要几十毫秒  图像处理周期被直接拖长
+    //控制周期一长一短  舵机就跟着一顿一顿  所以跑起来之后降频显示
+    if(run_flag != 0)
+    {
+        refresh_cnt++;
+        if(refresh_cnt < 20)
+            return;
+        refresh_cnt = 0;
+    }
+
     if(run_flag == 0)
               {
     tft180_show_gray_image(0,0,Pixle[0],LCDW,LCDH,LCDW,LCDH,1);             //二值化图像

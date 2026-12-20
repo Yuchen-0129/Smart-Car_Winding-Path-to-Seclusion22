@@ -8,6 +8,7 @@
 #include "Fuzzy.h"
 #include "C_H.h"
 #include "motor.h"
+#include "math.h"
 //int steer_middle;                //舵机中值
 //int steer_left;                  //左转
 //int steer_right;                 //右转
@@ -60,13 +61,47 @@ void SteerPID_Realize(float offset) {
       SteerErr;  //
   int PWM;
   float kp_two = 0.3;
-  //  static int err_sum = 0;
+  float Derr;
+  static uint32 Frame_Last = 0;            //上一次处理过的图像帧号
+  static float LastError = 0;              //上一帧的偏差
+  static float Derr_LPF = 0;               //低通之后的微分项
+  static int PWM_Last = steer_middle;      //上一周期的舵机输出
+
   iError = offset;  //计算当前误差
+
+  //死区  直道上零点几个像素的图像噪声不再驱动舵机
+  //这部分噪声本来就不是车的真实偏差  跟着它修只会原地抖
+  if (iError > -SystemData.steer_dead && iError < SystemData.steer_dead)
+    iError = 0;
+
+  //微分只在图像更新的那一帧算
+  //舵机中断10ms跑一次  而图像20ms才出一帧  原来每两次中断里有一次微分等于整帧差值
+  //另一次等于0  等于给舵机送了一串50Hz的方波  D=30时幅度就是±30倍的帧间差  这是抖动的主因
+  //现在帧号没变就沿用上一次的微分值  帧号变了才更新  并且再过一道一阶低通
+  if (ImageStatus.Frame_Count != Frame_Last) {
+    Frame_Last = ImageStatus.Frame_Count;
+    Derr = iError - LastError;
+    LastError = iError;
+    Derr_LPF += SystemData.steer_d_lpf * (Derr - Derr_LPF);
+  }
+
   SteerErr =
       SteerPIDdata.P * iError +
-      iError*abs(iError)*kp_two+(iError - SteerPIDdata.LastError)*SteerPIDdata.D;  //位置式PID算式
-  SteerPIDdata.LastError = iError;                         //更新上次误差
-  PWM = steer_middle - SteerErr;
+      iError*fabsf(iError)*kp_two+Derr_LPF*SteerPIDdata.D;  //位置式PID算式
+  SteerPIDdata.LastError = (int)iError;                     //更新上次误差  这个只给外面看
+  PWM = (int)(steer_middle - SteerErr);
+
+  //输出限速  把舵机单周期的动作量压在steer_slew以内
+  //机械上的高频抖动直接被削掉  真实的大打角因为能连续累加几个周期  基本不受影响
+  if (PWM - PWM_Last > SystemData.steer_slew)
+    PWM = PWM_Last + SystemData.steer_slew;
+  else if (PWM_Last - PWM > SystemData.steer_slew)
+    PWM = PWM_Last - SystemData.steer_slew;
+
+  LimitLeft(PWM);
+  LimitRight(PWM);  //限幅
+  PWM_Last = PWM;
+  S3010_Duty = PWM;
 
   SteerControl(PWM);
 }

@@ -30,6 +30,7 @@ static int IntervalLow = 0, IntervalHigh = 0;      //定义高低扫描区间
 static int ytemp = 0;                              //存放行
 static int TFSite = 0, FTSite = 0;                 //存放行
 static float DetR = 0, DetL = 0;                   //存放斜率
+static float Center_Smooth[60];                    //中线滤波用的临时数组  避免原地滤波
 static int BottomBorderRight = 79,                 //59行右边界
 BottomBorderLeft = 0,                              //59行左边界
 BottomCenter = 0;                                  //59行中点
@@ -333,11 +334,29 @@ uint8 Threshold_deal(uint8* image,
 }
 
 void Get01change_dajin() {
-  ImageStatus.Threshold = Threshold_deal(Image_Use[0], LCDW, LCDH, ImageStatus.Threshold_detach);
-  if (ImageStatus.Threshold < ImageStatus.Threshold_static)
-    ImageStatus.Threshold = ImageStatus.Threshold_static;
+  static int Threshold_last = 0;                   //上一帧的阈值  用来做时域平滑
+  int thre_new;
   uint8 i, j = 0;
   uint8 thre;
+
+  thre_new = Threshold_deal(Image_Use[0], LCDW, LCDH, ImageStatus.Threshold_detach);
+  if (thre_new < (int)ImageStatus.Threshold_static)
+    thre_new = (int)ImageStatus.Threshold_static;
+
+  //大津法每帧都重算  光照稍变阈值就跳几个灰度级  边线跟着一起跳
+  //这里先给阈值限速  再做一阶低通  让边线在相邻帧之间保持连续
+  if (Threshold_last == 0)
+    Threshold_last = thre_new;                     //第一帧直接用  不做平滑
+  else {
+    if (thre_new - Threshold_last > 6)
+      thre_new = Threshold_last + 6;
+    else if (Threshold_last - thre_new > 6)
+      thre_new = Threshold_last - 6;
+    thre_new = (Threshold_last * 3 + thre_new) / 4;
+  }
+  Threshold_last = thre_new;
+  ImageStatus.Threshold = (uint8)thre_new;
+
   for (i = 0; i < LCDH; i++) {
     for (j = 0; j < LCDW; j++) {
       if (j <= 15)
@@ -358,18 +377,29 @@ void Get01change_dajin() {
 }
 
 
+static uint8 Pixle_Temp[LCDH][LCDW];     //滤波用的图像副本
+
 //像素滤波
+//原来只在10~40行、10~70列把"被白点包围的黑点"补成白  而且是原地滤波
+//改成全图四邻域多数表决  黑白两个方向都滤  并且在副本上判断
+//原地滤波会让前一个点的结果影响后一个点  边线在噪声大的时候会被一路带偏
 void Pixle_Filter() {
   int nr;  //行
   int nc;  //列
+  int sum;
 
-  for (nr = 10; nr < 40; nr++) {
-    for (nc = 10; nc < 70; nc = nc + 1) {
-      if ((Pixle[nr][nc] == 0) && (Pixle[nr - 1][nc] + Pixle[nr + 1][nc] +
-                                       Pixle[nr][nc + 1] + Pixle[nr][nc - 1] >=
-                                   3)) {
-        Pixle[nr][nc] = 1;
-      }
+  for (nr = 0; nr < LCDH; nr++)
+    for (nc = 0; nc < LCDW; nc++)
+      Pixle_Temp[nr][nc] = Pixle[nr][nc];
+
+  for (nr = 1; nr < LCDH - 1; nr++) {
+    for (nc = 1; nc < LCDW - 1; nc = nc + 1) {
+      sum = Pixle_Temp[nr - 1][nc] + Pixle_Temp[nr + 1][nc] +
+            Pixle_Temp[nr][nc + 1] + Pixle_Temp[nr][nc - 1];
+      if (Pixle_Temp[nr][nc] == 0 && sum >= 3)
+        Pixle[nr][nc] = 1;                         //孤立黑点补成白
+      else if (Pixle_Temp[nr][nc] == 1 && sum <= 1)
+        Pixle[nr][nc] = 0;                         //孤立白点滤成黑  原来没做
     }
   }
 }
@@ -563,21 +593,47 @@ static void DrawLinesProcess(void)  //////不用更改
   {                        //太远的图像不稳定，OFFLine以后的不处理
     PicTemp = Pixle[Ysite];
     JumpPointtypedef JumpPoint[2];                                          // 0左1右
+    int SlopeL, SlopeR;                                                     //下面两行的边线变化量
+    int PredictL, PredictR;                                                 //本行边线的预测位置
+    int ScanL, ScanR;                                                       //本行实际扫描半宽
+    int ScanBase;
+
     if (ImageStatus.Road_type != Cross_ture
-           /* &&SystemData.SpeedData.Length*OX>500*/) {
-      IntervalLow =ImageDeal[Ysite + 1].RightBorder -ImageScanInterval;             //从上一行右边线-Interval的点开始（确定扫描开始点）
-      IntervalHigh =ImageDeal[Ysite + 1].RightBorder + ImageScanInterval;           //到上一行右边线+Interval的点结束（确定扫描结束点）
-    } else {
-      IntervalLow =ImageDeal[Ysite + 1].RightBorder -ImageScanInterval_Cross;       //从上一行右边线-Interval_Cross的点开始（确定扫描开始点）
-      IntervalHigh = ImageDeal[Ysite + 1].RightBorder + ImageScanInterval_Cross;    //到上一行右边线+Interval_Cross的点开始（确定扫描开始点）
-    }
+           /* &&SystemData.SpeedData.Length*OX>500*/)
+      ScanBase = ImageScanInterval;
+    else
+      ScanBase = ImageScanInterval_Cross;
+
+    //原来固定在上一行边线左右各ScanBase个点里找跳变
+    //高速时图像有拖影  急弯里相邻行的边线能差4~6个点  窗口太窄就扫不到跳变  只能按丢边处理
+    //丢边一多就要靠延长线去猜  猜出来的中线每帧都不一样  这是高速抖动的另一个来源
+    //这里用下面两行的变化量把窗口中心往边线前进的方向推一格  同时按变化量把窗口加宽
+    SlopeR = ImageDeal[Ysite + 1].RightBorder - ImageDeal[Ysite + 2].RightBorder;
+    SlopeL = ImageDeal[Ysite + 1].LeftBorder - ImageDeal[Ysite + 2].LeftBorder;
+    SlopeR = Limit(SlopeR, 4, -4);                                          //预测量限幅  免得单个坏点把窗口带飞
+    SlopeL = Limit(SlopeL, 4, -4);
+
+    PredictR = ImageDeal[Ysite + 1].RightBorder + SlopeR;
+    PredictL = ImageDeal[Ysite + 1].LeftBorder + SlopeL;
+    PredictR = Limit(PredictR, 78, 1);                                      //预测位置必须留在图像内
+    PredictL = Limit(PredictL, 78, 1);                                      //否则扫描区间会塌成一个点  GetJumpPointFromDet不写结果
+    ScanR = ScanBase + abs(SlopeR);
+    ScanL = ScanBase + abs(SlopeL);
+
+    JumpPoint[0].point = ImageDeal[Ysite + 1].LeftBorder;                   //先给个默认值  扫不到的时候沿用上一行
+    JumpPoint[0].type = 'W';
+    JumpPoint[1].point = ImageDeal[Ysite + 1].RightBorder;
+    JumpPoint[1].type = 'W';
+
+    IntervalLow = PredictR - ScanR;                                         //从预测右边线-ScanR的点开始（确定扫描开始点）
+    IntervalHigh = PredictR + ScanR;                                        //到预测右边线+ScanR的点结束（确定扫描结束点）
 
     LimitL(IntervalLow);   //确定左扫描区间并进行限制
     LimitH(IntervalHigh);  //确定右扫描区间并进行限制
     GetJumpPointFromDet(PicTemp, 'R', IntervalLow, IntervalHigh,&JumpPoint[1]);     //扫右边线
 
-    IntervalLow =ImageDeal[Ysite + 1].LeftBorder -ImageScanInterval;                //从上一行左边线-5的点开始（确定扫描开始点）
-    IntervalHigh =ImageDeal[Ysite + 1].LeftBorder +ImageScanInterval;               //到上一行左边线+5的点结束（确定扫描结束点）
+    IntervalLow = PredictL - ScanL;                                         //从预测左边线-ScanL的点开始（确定扫描开始点）
+    IntervalHigh = PredictL + ScanL;                                        //到预测左边线+ScanL的点结束（确定扫描结束点）
 
     LimitL(IntervalLow);   //确定左扫描区间并进行限制
     LimitH(IntervalHigh);  //确定右扫描区间并进行限制
@@ -1160,7 +1216,41 @@ static void RouteFilter(void) {
         }
       }
     }
-    ImageDeal[Ysite].Center =(ImageDeal[Ysite - 1].Center + 2 * ImageDeal[Ysite].Center) /3;                                  //求平均，应该会比较滑  本来是上下两点平均
+  }
+
+  //原来这里是 Center = (Center[y-1] + 2*Center[y]) / 3  直接写回ImageDeal
+  //一是原地滤波  上一行已经被改过  滤波核实际上是歪的
+  //二是整数除法每行都往下取整  等于每行固定往左偏1/3个像素  直道上车会一直贴着左边跑
+  //改成先拷到临时数组再算  并且四舍五入
+  for (Ysite = 59; Ysite >= ImageStatus.OFFLine; Ysite--)
+    Center_Smooth[Ysite] = (float)ImageDeal[Ysite].Center;
+
+  for (Ysite = 58; Ysite >= (ImageStatus.OFFLine + 1); Ysite--)
+    ImageDeal[Ysite].Center = (int)((Center_Smooth[Ysite + 1] +
+                                     2.0f * Center_Smooth[Ysite] +
+                                     Center_Smooth[Ysite - 1]) * 0.25f + 0.5f);
+}
+
+//中线中值滤波  专门去掉单行尖刺
+//补线和丢边偶尔会在某一行甩出一个离谱的中点  加权平均只能把尖刺抹平一部分
+//中值能直接把它丢掉  对高速时的抖动最有效
+static void CenterMedianFilter(void) {
+  int a, b, c, m;
+
+  for (Ysite = 59; Ysite >= ImageStatus.OFFLine; Ysite--)
+    Center_Smooth[Ysite] = (float)ImageDeal[Ysite].Center;
+
+  for (Ysite = 58; Ysite >= (ImageStatus.OFFLine + 1); Ysite--) {
+    a = (int)Center_Smooth[Ysite + 1];
+    b = (int)Center_Smooth[Ysite];
+    c = (int)Center_Smooth[Ysite - 1];
+    if ((a <= b && b <= c) || (c <= b && b <= a))
+      m = b;
+    else if ((b <= a && a <= c) || (c <= a && a <= b))
+      m = a;
+    else
+      m = c;
+    ImageDeal[Ysite].Center = m;
   }
 }
 
@@ -2012,12 +2102,23 @@ uint8 all_stop_car[] = "9";
 //extern int rukubz;
 /****出界处理********/
 void Stop_Test() {
+ static uint8 lose_cnt = 0;                    //连续看不到赛道的帧数
+
  if (SystemData.SpeedData.Length * OX > 20) {//强保护
 
 //      if (ImageStatus.OFFLine >= 55)           //如果电磁很小并且可视距离基本没有就表示出界
 //           SystemData.Stop = 1;
      // else SystemData.Stop = 0;
-     if (ImageStatus.OFFLine >= 55)           //如果电磁很小并且可视距离基本没有就表示出界
+     //原来单帧OFFLine>=55就停车  一帧噪声或者过坡道瞬间看不见都会误停
+     //改成连续8帧才算真出界  中间看得见就把计数往回减
+     if (ImageStatus.OFFLine >= 55) {
+       if (lose_cnt < 250)
+         lose_cnt++;
+     } else if (lose_cnt > 0) {
+       lose_cnt--;
+     }
+
+     if (lose_cnt >= 8)                       //如果电磁很小并且可视距离基本没有就表示出界
            SystemData.Stop = 1;
 
   }
@@ -2074,13 +2175,37 @@ void GetDet() {
   int TowPoint = 0;
   float SpeedGain = 0;
   float UnitAll = 0;
+  float CurveGain = 0;                                                                  //弯道前瞻缩短量
+  int Half = 0;                                                                         //加权窗口半宽
+  int i;
+  static float Det_Last = 0;                                                            //上一帧滤波后的偏差
+  static uint8 Det_Init = 0;
 
-  SpeedGain=(SystemData.SpeedData.nowspeed - SystemData.SpeedData.MinSpeed) * 0.2 +0.5 ;//根据速度调整前瞻的因子   速度高于80  增益为负数  前瞻加长
+  //中线斜率  用远端和近端的中点差除以行数  值越大说明弯越急
+  if (ImageStatus.OFFLine < 45)
+    ImageStatus.Center_k = fabsf((float)(ImageDeal[ImageStatus.OFFLine + 3].Center -
+                                         ImageDeal[55].Center)) /
+                           (float)(55 - ImageStatus.OFFLine - 3);
+  else
+    ImageStatus.Center_k = 0;
+
+  //根据速度调整前瞻的因子  速度越高前瞻越长
+  //系数原来是0.2  而nowspeed的量程(MinSpeed到MaxSpeed)有80个计数  乘0.2直接冲到上限3饱和
+  //等于速度自适应完全没起作用  改成0.04刚好把整个速度区间映射到0~3
+  SpeedGain=(SystemData.SpeedData.nowspeed - SystemData.SpeedData.MinSpeed) * 0.04 +0.5 ;
 
     if (SpeedGain >= 3)
       SpeedGain = 3;
     else if (SpeedGain <= -1)
       SpeedGain = -1;
+
+    //急弯里前瞻还按直道那么长的话  远端中线在相邻两帧之间能差好几个像素  舵机就跟着来回修
+    //所以弯越急前瞻越往回收  TowPoint是行号  行号越大离车越近
+    CurveGain = ImageStatus.Center_k * 6.0f;
+    if (CurveGain >= 6)
+      CurveGain = 6;
+    else if (CurveGain <= 0)
+      CurveGain = 0;
 
     if ((ImageStatus.Road_type == RightCirque ||ImageStatus.Road_type == LeftCirque)&&ImageStatus.CirqueOff == 'F')
     TowPoint = 30;                                                                      //圆环前瞻
@@ -2097,7 +2222,7 @@ void GetDet() {
       TowPoint=30;
   }
 else
-    TowPoint = ImageStatus.TowPoint-SpeedGain;                                          //速度越快前瞻越长
+    TowPoint = ImageStatus.TowPoint-SpeedGain+CurveGain;                                //速度越快前瞻越长  弯越急前瞻越短
 
   if (TowPoint < ImageStatus.OFFLine)
     TowPoint = ImageStatus.OFFLine + 1;
@@ -2105,40 +2230,49 @@ else
   if (TowPoint >= 49)
     TowPoint = 49;
 
-  if ((TowPoint - 5) >= ImageStatus.OFFLine) {                                          //前瞻取设定前瞻还是可视距离  需要分情况讨论
-    for (int Ysite = (TowPoint - 5); Ysite < TowPoint; Ysite++) {
-      DetTemp = DetTemp + Weighting[TowPoint - Ysite - 1] * (ImageDeal[Ysite].Center);
-      UnitAll = UnitAll + Weighting[TowPoint - Ysite - 1];
-    }
-    for (Ysite = (TowPoint + 5); Ysite > TowPoint; Ysite--) {
-      DetTemp += Weighting[-TowPoint + Ysite - 1] * (ImageDeal[Ysite].Center);
-      UnitAll += Weighting[-TowPoint + Ysite - 1];
-    }
-    DetTemp = (ImageDeal[TowPoint].Center + DetTemp) / (UnitAll + 1);
+  //原来分三种情况算加权平均  第二种情况取的是循环结束后的Ysite  第三种情况的权重下标
+  //在某些OFFLine下会算成负数  越界读到Weighting前面的内存  偶发的大偏差就是这么来的
+  //这里统一成"以前瞻行为中心、上下对称取Half行"  Half按可视距离和图像边界自动收缩  永远不越界
+  Half = 5;
+  if ((TowPoint - Half) < (int)ImageStatus.OFFLine)
+    Half = TowPoint - (int)ImageStatus.OFFLine;
+  if ((TowPoint + Half) > 58)
+    Half = 58 - TowPoint;
+  if (Half > 5)
+    Half = 5;
+  if (Half < 0)
+    Half = 0;
 
-  } else if (TowPoint > ImageStatus.OFFLine) {
-    for (Ysite = ImageStatus.OFFLine; Ysite < TowPoint; Ysite++) {
-      DetTemp += Weighting[TowPoint - Ysite - 1] * (ImageDeal[Ysite].Center);
-      UnitAll += Weighting[TowPoint - Ysite - 1];
-    }
-    for (Ysite = (TowPoint + TowPoint - ImageStatus.OFFLine); Ysite > TowPoint;
-         Ysite--) {
-      DetTemp += Weighting[-TowPoint + Ysite - 1] * (ImageDeal[Ysite].Center);
-      UnitAll += Weighting[-TowPoint + Ysite - 1];
-    }
-    DetTemp = (ImageDeal[Ysite].Center + DetTemp) / (UnitAll + 1);
-  } else if (ImageStatus.OFFLine < 49) {
-    for (Ysite = (ImageStatus.OFFLine + 3); Ysite > ImageStatus.OFFLine;
-         Ysite--) {
-      DetTemp += Weighting[-TowPoint + Ysite - 1] * (ImageDeal[Ysite].Center);
-      UnitAll += Weighting[-TowPoint + Ysite - 1];
-    }
-    DetTemp = (ImageDeal[ImageStatus.OFFLine].Center + DetTemp) / (UnitAll + 1);
+  DetTemp = (float)ImageDeal[TowPoint].Center;
+  UnitAll = 1.0f;
+  for (i = 1; i <= Half; i++) {
+    DetTemp += Weighting[i - 1] * (float)(ImageDeal[TowPoint - i].Center +
+                                          ImageDeal[TowPoint + i].Center);
+    UnitAll += 2.0f * Weighting[i - 1];
+  }
+  DetTemp = DetTemp / UnitAll;
 
-  } else
-    DetTemp =ImageStatus.Det_True;                                                     //如果是出现OFFLine>50情况，保持上一次的偏差值
+  if (Det_Init == 0) {                                                                 //第一帧直接对齐  否则滤波要从0慢慢爬上来  一上电舵机就会往死里打
+    Det_Last = DetTemp;
+    Det_Init = 1;
+  }
 
-  ImageStatus.Det_True = DetTemp;                                                      //此时的解算出来的平均图像偏差
+  if (ImageStatus.OFFLine >= 50)
+    DetTemp = Det_Last;                                                                //看不见赛道了  保持上一次的偏差值
+
+  //偏差限速  元素补线切换的那一帧中线会整体平移十几个像素
+  //不限速的话这个阶跃会原样打到舵机上  车身直接一歪
+  if (DetTemp - Det_Last > SystemData.det_slew)
+    DetTemp = Det_Last + SystemData.det_slew;
+  else if (Det_Last - DetTemp > SystemData.det_slew)
+    DetTemp = Det_Last - SystemData.det_slew;
+
+  DetTemp = Det_Last + SystemData.det_lpf * (DetTemp - Det_Last);                       //一阶低通  滤掉图像噪声
+  Det_Last = DetTemp;
+
+  ImageStatus.Det_True_f = DetTemp;                                                    //浮点偏差  舵机用这个
+  ImageStatus.Det_True = (int)(DetTemp + 0.5f);                                        //整型偏差  只给屏幕显示用
+  ImageStatus.Frame_Count++;                                                           //告诉舵机中断  这是新的一帧
 
   ImageStatus.TowPoint_True = TowPoint;                                                //此时的前瞻
 }
@@ -2175,6 +2309,7 @@ void ImageProcess(void) {
   DrawExtensionLine();
   RouteFilter();        //中线滤波平滑 2us
   Element_Handle();  // 3us
+  CenterMedianFilter(); //去中线尖刺  放在元素补线之后  补线产生的尖刺也一起去掉
   Stop_Test();           //
   GetDet();               //
 }

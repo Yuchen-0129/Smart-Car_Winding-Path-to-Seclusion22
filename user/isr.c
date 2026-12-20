@@ -58,7 +58,7 @@ IFX_INTERRUPT(cc60_pit_ch1_isr, 0, CCU6_0_CH1_ISR_PRIORITY)
 {
     interrupt_global_enable(0);                     // 开启中断嵌套
 
-    SteerPID_Realize(ImageStatus.Det_True - ImageStatus.MiddleLine);  //偏差为-39-39 ImageStatus.Det_True - ImageStatus.MiddleLine
+    SteerPID_Realize(ImageStatus.Det_True_f - (float)ImageStatus.MiddleLine);  //偏差为-39-39  用浮点的Det_True_f  整型的Det_True只给屏幕显示
 
 
     pit_clear_flag(CCU60_CH1);

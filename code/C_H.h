@@ -110,6 +110,9 @@ typedef struct {
   int TowPoint_Offset_Max;  //最大偏置系数         没用
   int TowPoint_Offset_Min;  //最小偏置系数         没用
   int Det_True;             //由GetDet()函数解算出来的平均图像偏差
+  float Det_True_f;         //浮点偏差  舵机直接用这个  避免整数量化带来的台阶抖动
+  float Center_k;           //中线斜率  衡量弯道曲率  用于前瞻和速度决策
+  uint32 Frame_Count;       //图像帧计数  舵机中断据此判断偏差是否是新的一帧
   int Det_all;              //图像的近端到远端的总偏差
   float Det_all_k;          //斜率
 
@@ -250,6 +253,13 @@ typedef struct{
 
   int rounds; // 圈数
   int speed_per_round; // 每圈减速多少
+
+  //舵机与图像的滤波限幅参数  抖动大就往"更平滑"的方向调
+  float steer_dead;   //偏差死区(像素)  小于该值不动舵机  抑制直道上的来回蹭
+  float steer_d_lpf;  //D项一阶低通系数 0~1  越小越平滑  越大越跟手
+  int   steer_slew;   //舵机每个控制周期(10ms)允许变化的最大PWM计数
+  float det_lpf;      //图像偏差一阶低通系数 0~1
+  float det_slew;     //图像偏差每帧允许变化的最大像素数
 
   SpeedDatatypedef SpeedData;
 } SystemDatatypdef;

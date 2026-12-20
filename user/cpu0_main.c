@@ -61,7 +61,8 @@ int core0_main(void)
     Start_gpio_init(); // 软启动开跑初始化
     mt9v03x_set_exposure_time(300);  // 曝光时间300
     pit_init(CCU61_CH0,5000);        // 5ms中断 电机控制
-    pit_init(CCU60_CH1,10000);     // 20ms中断 舵机控制
+    pit_init(CCU60_CH1,10000);     // 10ms中断 舵机控制（原注释写的20ms是错的，这里是10000us）
+                                   // 图像20ms才一帧，所以舵机的微分在 SteerPID_Realize 里按帧号同步，不能每次中断都算
     // 此处编写用户代码 例如外设初始化代码等
     cpu_wait_event_ready();          // 等待所有核心初始化完毕
     while (TRUE)
